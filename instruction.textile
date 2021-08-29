@@ -1,0 +1,631 @@
+@Slf4j
+public abstract class ThreadContext {
+    private static final ThreadLocal<Map<Object, Object>> resources = new ThreadLocal<Map<Object, Object>>(){
+        @Override
+        protected Map<Object, Object> initialValue() {
+            return new HashMap<Object, Object>();
+        }
+    };
+
+    protected ThreadContext() {
+    }
+
+    public static Map<Object, Object> getResources() {
+        return resources != null ? new HashMap<Object, Object>(resources.get()) : null;
+    }
+
+    public static void putAll(Map<Object, Object> newResources) {
+        if (newResources == null || newResources.isEmpty()) {
+            return;
+        }
+        resources.get().clear();
+        resources.get().putAll(newResources);
+    }
+
+    private static Object getValue(Object key) {
+        return resources.get().get(key);
+    }
+
+    public static <T> T get(Object key) {
+        if (log.isTraceEnabled()) {
+            String msg = "get() - in thread [" + Thread.currentThread().getName() + "]";
+            log.trace(msg);
+        }
+
+        Object value = getValue(key);
+        if ((value != null) && log.isTraceEnabled()) {
+            String msg = "Retrieved value of type [" + value.getClass().getName() + "] for key [" +
+                    key + "] " + "bound to thread [" + Thread.currentThread().getName() + "]";
+            log.trace(msg);
+        }
+        return (T)value;
+    }
+
+    public static void put(Object key, Object value) {
+        if (key == null) {
+            throw new IllegalArgumentException("key cannot be null");
+        }
+
+        if (value == null) {
+            remove(key);
+            return;
+        }
+
+        resources.get().put(key, value);
+
+        if (log.isTraceEnabled()) {
+            String msg = "Bound value of type [" + value.getClass().getName() + "] for key [" +
+                    key + "] to thread " + "[" + Thread.currentThread().getName() + "]";
+            log.trace(msg);
+        }
+    }
+
+    public static Object remove(Object key) {
+        Object value = resources.get().remove(key);
+
+        if ((value != null) && log.isTraceEnabled()) {
+            String msg = "Removed value of type [" + value.getClass().getName() + "] for key [" +
+                    key + "]" + "from thread [" + Thread.currentThread().getName() + "]";
+            log.trace(msg);
+        }
+
+        return value;
+    }
+
+    public static void clear() {
+        resources.remove();
+    }
+
+}
+
+public class LocalStringBuilder {
+
+    private static final String STRING_BUILDER_KEY = "stringbuiderKey";
+    
+    
+    public static StringBuilder getNew() {
+        StringBuilder stringBuilder = ThreadContext.get(STRING_BUILDER_KEY);
+        if(stringBuilder == null) {
+            stringBuilder = new StringBuilder(256);
+            ThreadContext.put(STRING_BUILDER_KEY, stringBuilder);
+        }
+        stringBuilder.setLength(0);
+        return stringBuilder;
+    }
+    
+    
+}
+
+public class UserUtil {
+
+    private static final String USER_ID_KEY = "webUserId";
+
+    public static long getUserId() {
+        Long userId =  7245L;//ThreadContext.get(USER_ID_KEY);
+        return userId == null ? 0L : userId.longValue();
+    }
+
+    public static void bind(Long userId) {
+        if (userId != null) {
+            ThreadContext.put(USER_ID_KEY, userId);
+        }
+    }
+
+
+    public static void unbindUser() {
+        ThreadContext.remove(USER_ID_KEY);
+    }
+
+}
+
+@Slf4j
+@Component
+public class UserIdentificationFilter extends OncePerRequestFilter {
+    
+    @Autowired
+    private UserRetrieveService userRetrieveService;
+    @Autowired
+    private BlackService blackService;
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest _request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+        HttpServletRequest request = (HttpServletRequest) _request;
+        // 检查请求合法性
+        long userId = 5023697245L;//checkRequest(request, response);
+        if(userId == 0) {
+            return;
+        }
+        if (log.isDebugEnabled()) {
+            log.debug("request ok. url={}, userId={}", request.getRequestURI(), userId);
+        }
+        // 绑定到当前线程，供后续使用
+        log.info("bind  userId={}",userId);
+        UserUtil.bind(userId);
+        try {
+            filterChain.doFilter(_request, response);
+        } finally {
+            log.info("unbind  userId={}",userId);
+            UserUtil.unbindUser();
+        }        
+    }
+
+    private long checkRequest(HttpServletRequest request, ServletResponse response) {
+        // 从coookie中获取userid, uuid 和 token 等信息
+        long cookieUserId = 0L;
+        String uuid = null;
+        String token = null;
+        Cookie[] cookies = request.getCookies();
+        StringBuilder stringBuilder = LocalStringBuilder.getNew();
+        if(log.isDebugEnabled()) {
+            stringBuilder.append("Reqest: ").append(request.getRequestURI()).append("<").append(request.getMethod()).append(">\n");
+            stringBuilder.append("    -cookies: {");
+        }
+        if (cookies != null) {
+            for (Cookie cookie : cookies) {
+                String cookieName = cookie.getName();
+                String cookieValue = StringUtils.trimToEmpty(cookie.getValue());
+                if(log.isDebugEnabled() && WebConstant.DEBUG_COOKIE_PARAM.contains(cookieName)) {
+                    stringBuilder.append(cookieName).append(" : ").append(cookieValue).append(", ");
+                }
+                if ("userid".equals(cookieName) && NumberUtils.isNumber(cookieValue)) {
+                    cookieUserId = Long.parseLong(cookieValue);
+                    continue;
+                }
+                if ("uuid".equals(cookieName) && StringUtils.isNotBlank(cookieValue)) {
+                    uuid = cookieValue;
+                    continue;
+                }
+                if("token".endsWith(cookieName) && StringUtils.isNotBlank(cookieValue)) {
+                    token = cookieValue;
+                    
+                    continue;
+                }
+            }
+        }
+        
+        if(log.isDebugEnabled()) {
+            stringBuilder.append("}\n");
+            stringBuilder.append("    -param: {");
+            for(String key : WebConstant.DEBUG_REQEST_PARAM) {
+                stringBuilder.append(key).append(" : ").append(request.getParameter(key)).append(", ");
+            }
+            stringBuilder.append("}");
+            log.debug(stringBuilder.toString());
+        }
+
+
+
+        if(WebConstant.USER_PARAM_USERID_FIRST) {
+            String paramUserid = request.getParameter("userid");
+
+            if(StringUtils.isNotEmpty(paramUserid)) {
+                cookieUserId = Long.parseLong(paramUserid);
+            }
+        }
+
+
+
+        ServiceResult<Boolean> rst = blackService.inBlack(cookieUserId, uuid, null);
+        if(rst.hasError()) {
+            responseError(response, ResultBean.fail(rst.getCode(), rst.getMsg()));
+            return 0;
+        }
+        
+        // 手机号
+        String mobile = null;
+        // 用户ID
+        long userId = 0;
+
+        
+        return userId;
+    }
+
+    private void responseError(ServletResponse response, ResultBean err) {
+        try {
+            response.setContentType("application/json; charset=utf-8");
+            response.getWriter().write(JSON.toJSONString(err));
+            response.flushBuffer();
+        } catch (IOException e) {
+            log.warn("response error.", e.getMessage());
+        }
+    }
+
+}
+
+@Configuration
+public class WebMvcConfiguration  {
+
+
+    @Autowired
+    private UserIdentificationFilter userIdentificationFilter;
+
+    @Bean
+    @Order(999)
+    public FilterRegistrationBean userIdentificationFilterRegistration() {
+        FilterRegistrationBean registration = new FilterRegistrationBean();
+        registration.setFilter(userIdentificationFilter);
+        registration.addUrlPatterns("/v0/*");
+        registration.addUrlPatterns("/v1/*");
+        registration.addUrlPatterns("/v2/*");
+        //registration.addInitParameter("paramName", "paramValue");
+        registration.setName("userIdentificationFilter");
+        return registration;
+    }
+    
+}
+
+
+@Repository
+public class UserInfoDao {
+
+    @Autowired
+    private UserInfoMapper userInfoMapper;
+
+
+    public UserInfo getUserInfo(long userId) {
+        UserInfoExample example = new UserInfoExample();
+        example.createCriteria().andUidEqualTo(userId);
+        example.setLimit(1);
+        List<UserInfo> userInfos = userInfoMapper.selectByExample(example);
+        return userInfos.isEmpty() ? null : userInfos.get(0); 
+    }
+    
+    public void insert(UserInfo userInfo) {
+        userInfoMapper.insertSelective(userInfo);
+    }
+    
+    
+}
+
+
+@Service
+@Slf4j
+public class UserInfoService {
+    
+    @Autowired
+    private UserInfoDao userInfoDao;
+    
+    
+    public UserInfo getUser(long userId) {
+        return userInfoDao.getUserInfo(userId);
+    }
+    
+    public long createUser(long userId, String extPrize) {
+        long seqid = idGenService.nextUserInfoId();
+        UserInfo userInfo = new UserInfo();
+        userInfo.setUid(userId);
+        userInfo.setCreatetime(new Date());
+        userInfo.setSeqid(seqid);
+        if (StringUtils.isNotBlank(extPrize)) {
+            userInfo.setExtprize(extPrize);
+        }
+        userInfoDao.insert(userInfo);
+        return seqid;
+    }
+    
+    public void updateUserByUid(UserInfo userInfo) {
+        userInfoDao.updateUserInfoByUid(userInfo);
+    }
+    
+    public void createNewUserIfNotExist(long userId) {
+        UserInfo user = getUser(userId);
+        if(user == null) {
+            try {
+                createUser(userId, null);
+            } catch (DuplicateKeyException e) {
+                log.error("duplicate uid: {}", userId);
+            }
+        }
+    }
+    
+    
+}
+
+log4j2-offline.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration status="debug">
+    <appenders>
+        <!--异步磁盘appender，默认按天&按512M文件大小切分日志，默认最多保留30个日志文件，默认为noblocking写日志模式-->
+        <XMDFile name="requestLog" fileName="request.log" rolloverMax="5"></XMDFile>
+
+        <!--ERROR日志、WARN日志单独输出到一个文件-->
+        <XMDFile name="errorLog" fileName="error.log">
+            <ThresholdFilter level="error" onMatch="ACCEPT" onMismatch="DENY"/>
+        </XMDFile>
+        <XMDFile name="warnLog" fileName="warn.log">
+            <Filters>
+                <ThresholdFilter level="error" onMatch="ACCEPT" onMismatch="NEUTRAL"/>
+                <ThresholdFilter level="warn" onMatch="ACCEPT" onMismatch="DENY"/>
+            </Filters>
+        </XMDFile>
+
+        <!--日志远程上报-->
+
+    </appenders>
+
+    <loggers>
+        <logger name="com.gongsi" level="info"/>
+
+        <logger name="com.xxxxxxx" level="info"/>
+        <logger name="com.xxxxxxx.filter" level="info"/>
+        <logger name="com.xxxxxxx.controller" level="info"/>
+        <logger name="com.xxxxxxx.thrift" level="info"/>
+        <logger name="com.xxxxxxx.controller.xxxController" level="info"/>
+        <logger name="com.xxxxxxx.service.xxxService" level="info"/>
+
+        <logger name="org.springframework" level="info"/>
+
+        <root level="info">
+            <appender-ref ref="requestLog"/>
+            <appender-ref ref="warnLog"/>
+            <appender-ref ref="errorLog"/>
+            <!--appender-ref ref="ScribeAsyncAppender"/-->
+        </root>
+    </loggers>
+</configuration>
+
+application-dev.yml
+
+#日志配置文件位置
+logging:
+    config: classpath:log4j2/log4j2-offline.xml
+    application.yml
+    # web服务端口号
+server.port: 8080
+management:
+  endpoints:
+    web:
+      base-path: /monitor
+      path-mapping:
+        health: /alive
+spring:
+  profiles:
+    active: dev
+
+
+
+  
+  <?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE generatorConfiguration PUBLIC "-//mybatis.org//DTD MyBatis Generator Configuration 1.0//EN"
+        "http://mybatis.org/dtd/mybatis-generator-config_1_0.dtd">
+
+<generatorConfiguration>
+    <context id="MybatisGenerator" targetRuntime="MyBatis3">
+
+    <plugin type="org.mybatis.generator.plugins.EqualsHashCodePlugin" />
+    <plugin type="com.github.oceanc.mybatis3.generator.plugin.PaginationPlugin"/>
+
+    <commentGenerator>
+        <property name="suppressDate" value="true"/>
+        <property name="suppressAllComments" value="true"/>
+        <property name="javaFileEncoding" value="UTF-8"/>
+    </commentGenerator>
+
+    <!--load from properties 替换为申请的数据库地址、用户名、密码 目前对应offline-->
+    <jdbcConnection driverClass="com.mysql.jdbc.Driver"
+                    connectionURL="jdbc:mysql://127.0.0.1:5002/xxxxxx?socketTimeout=60000"
+                    userId="xxx"
+                    password="xxx">
+    </jdbcConnection>
+
+        <!-- 生成的 数据库映射对象domain 放置的位置 -->
+        <javaModelGenerator targetPackage="com.xxxxxx.dao.domain" targetProject="src/main/java">
+            <property name="enableSubPackages" value="true" />
+            <property name="trimStrings" value="true" />
+        </javaModelGenerator>
+
+        <!-- 生成的 访问数据库的mapper接口 放置的位置 -->
+        <sqlMapGenerator targetPackage="com.xxxxxx.dao.mapper" targetProject="src/main/resources">
+            <property name="enableSubPackages" value="true" />
+        </sqlMapGenerator>
+
+        <!-- 生成的 mapper.xml 放置的位置 -->
+        <javaClientGenerator type="XMLMAPPER" targetPackage="com.xxxxxx.dao.mapper"  targetProject="src/main/java">
+            <property name="enableSubPackages" value="true" />
+        </javaClientGenerator>
+
+    <!-- 示例 -->
+   <table tableName="prize_attr" domainObjectName="PrizeAttr">
+      <generatedKey column="id" sqlStatement="JDBC" identity="true"/>
+    </table>
+
+    </context>
+</generatorConfiguration>
+
+
+
+@InterfaceDoc(
+        displayName = "",
+        type = "restful",
+        description = "",
+        scenarios = "",
+        host = "http://xxxxxx"
+)
+@Controller
+@RequestMapping("/v0/kll")
+public class MyPrizeController {
+
+    @Autowired
+    private PrizeService prizeService;
+
+    @MethodDoc(
+            displayName = "",
+            description = " ",
+            responseParams = {
+                    @ParamDoc(name = "code", description = "状态码"),
+                    @ParamDoc(name = "msg", description = "错误信息"),
+                    @ParamDoc(name = "data", description = "数据"),
+            },
+            restExampleUrl = "http://xxxxxx/v0/kll/myPrize",
+            restExampleResponseData = "{\n" +
+                    "    \"data\": \"\",\n" +
+                    "    \"msg\": \"OK\",\n" +
+                    "    \"code\": 200 //0 成功\n" +
+                    "}",
+            extensions = {
+                    @ExtensionDoc(name = "SECURITY_PRIVILEGE", content = "不需要鉴权")
+            }
+    )
+    @ResponseBody
+    @RequestMapping(value = "/myPrize", produces = "application/json;charset=UTF-8", method = {RequestMethod.POST})
+    public ResultBean myPrize(HttpServletRequest request) {
+        long userId = UserUtil.getUserId();
+        JSONObject jo = prizeService.getMyPrize(userId);
+        return ResultBean.success(jo);
+    }
+}
+
+
+public enum ResStatus {
+    OK(200, "OK"),
+    
+    API_SWITCH_OFF(300, "API_SWITCH_OFF"),
+
+    
+    SYSTEM_ERROR(500,"SYSTEM_ERROR"),
+    SYS_CONFIG_ERROR(510, "SYSTEM_CONFIG_ERROR"),
+    
+    PARAM_ERROR(400,"PARAM_ERROR"),
+    USER_INFO_NOT_FOUND(410, "USER_INFO_NOT_FOUND" ),
+    DEDUCT_ERROR(420,"DEDUCT_ERROR"),
+
+    
+    LOGIC_ERROR(-1, "请勿重复操作"),
+    INPUT_ERROR(-2, "接口获取失败"),
+
+    ;
+    int value;
+    String msg;
+
+    ResStatus(int value, String msg) {
+        this.value = value;
+        this.msg = msg;
+    }
+
+    public int getValue() {
+        return value;
+    }
+
+    public String getMsg() {
+        return msg;
+    }
+}
+
+
+public class ResultBean {
+    private int    code;
+    private String msg;
+
+    @JsonSerialize(using=EncryptedJsonSerializer.class)
+    private Object data;
+
+    public int getCode() {
+        return code;
+    }
+
+    public void setCode(int code) {
+        this.code = code;
+    }
+
+    public String getMsg() {
+        return msg;
+    }
+
+    public void setMsg(String msg) {
+        this.msg = msg;
+    }
+
+    public Object getData() {
+        return data;
+    }
+
+    public void setData(Object data) {
+        this.data = data;
+    }
+
+    private ResultBean() {}
+
+    private ResultBean(int code, String msg, Object data) {
+        this.code = code;
+        this.msg = msg;
+        this.data = data;
+    }
+
+    private ResultBean(ResStatus status, Object data) {
+        this.code = status.getValue();
+        this.msg = status.getMsg();
+        this.data = data;
+    }
+    
+    public static ResultBean success() {
+        return success(null);
+    }
+
+    public static ResultBean success(Object data) {
+        return new ResultBean(ResStatus.OK, data);
+    }
+
+    public static ResultBean success(String msg) {
+        return new ResultBean(ResStatus.OK.getValue(), msg, null);
+    }
+
+    public static ResultBean fail(int code, String msg) {
+        return new ResultBean(code, msg, null);
+    }
+
+    public static ResultBean fail(ResStatus status) {
+        return new ResultBean(status.getValue(), status.getMsg(), null);
+    }
+
+    @Override
+    public String toString() {
+        final StringBuilder sb = new StringBuilder("{");
+        sb.append("\"code\":").append(code);
+        sb.append(",\"msg\":\"").append(msg).append('\"');
+        sb.append(",\"data\":").append(data);
+        sb.append('}');
+        return sb.toString();
+    }
+}
+
+
+@InterfaceDoc(
+        displayName = "",
+        type = "restful",
+        description = "x",
+        scenarios = "x",
+        host = "http://xxxx"
+)
+@Controller
+@RequestMapping("/v0/kll")
+public class MyPrizeController {
+
+    @Autowired
+    private PrizeService prizeService;
+
+    @MethodDoc(
+            displayName = "",
+            description = "x",
+            responseParams = {
+                    @ParamDoc(name = "code", description = "状态码"),
+                    @ParamDoc(name = "msg", description = "错误信息"),
+                    @ParamDoc(name = "data", description = "数据"),
+            },
+            restExampleUrl = "http://xxxxxx/v0/kll/myPrize",
+            restExampleResponseData = "{\n" +
+                    "    \"data\": \"\",\n" +
+                    "    \"msg\": \"OK\",\n" +
+                    "    \"code\": 200 //0 成功\n" +
+                    "}",
+            extensions = {
+                    @ExtensionDoc(name = "SECURITY_PRIVILEGE", content = "不需要鉴权")
+            }
+    )
+    @ResponseBody
+    @RequestMapping(value = "/myPrize", produces = "application/json;charset=UTF-8", method = {RequestMethod.POST})
+    public ResultBean myPrize(HttpServletRequest request) {
+        long userId = UserUtil.getUserId();
+        JSONObject jo = prizeService.getMyPrize(userId);
+        return ResultBean.success(jo);
+    }
+}
